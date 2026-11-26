@@ -45,10 +45,17 @@ $(PLATFORMS): deps
 	mkdir -p _build/Payload
 	cp -R _build/Applications/*.app _build/Payload/Feather.app
 	chmod -R 0755 _build/Payload/Feather.app
-	cp deps/* _build/Payload/Feather.app/ || true
-	# CODE_SIGNING_ALLOWED=NO leaves the embedded Plume library unsigned: sign it before the
-	# app, whose signature then seals it (an unsigned dylib does not load on Mac Catalyst).
-	find _build/Payload/Feather.app -name "libplume_bridge.dylib" -exec codesign --force --sign - --timestamp=none {} \;
+	# The server's certificate goes with the app's resources, before the signature that seals
+	# them: a Mac Catalyst app's are in Contents/Resources (its bundle root takes no files).
+	@if [ "$@" = "iphoneos" ]; then \
+		cp deps/* _build/Payload/Feather.app/ || true; \
+	else \
+		cp deps/* _build/Payload/Feather.app/Contents/Resources/ || true; \
+	fi
+	# CODE_SIGNING_ALLOWED=NO leaves the embedded Plume library and the loopback tunnel
+	# extension unsigned: sign them before the app, whose signature then seals them (an
+	# unsigned dylib does not load on Mac Catalyst).
+	find _build/Payload/Feather.app \( -name "libplume_bridge.dylib" -o -name "*.appex" \) -exec codesign --force --sign - --timestamp=none {} \;
 	codesign --force --sign - --timestamp=none _build/Payload/Feather.app
 
 	mkdir -p packages

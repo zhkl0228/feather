@@ -169,6 +169,19 @@ struct InstallPreviewView: View {
 							}
 						}
 					} else if await _installationMethod == 1 {
+						// The route to this device's services: LocalDevVPN's tunnel when it is on,
+						// otherwise Feather's own for as long as the installation takes
+						let tunnel = try await LoopbackTunnel.start()
+						defer {
+							if let tunnel {
+								LoopbackTunnel.stop(tunnel)
+							}
+						}
+						if tunnel != nil {
+							// Before iOS 17.4 the installer goes through the heartbeat's
+							// session, which could not connect without a tunnel
+							HeartbeatManager.shared.start(true)
+						}
 						let handler = await InstallationProxy(viewModel: viewModel)
 						try await handler.install(at: packageUrl, suspend: app.identifier == Bundle.main.bundleIdentifier!)
 					}
