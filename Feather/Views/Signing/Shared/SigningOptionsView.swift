@@ -129,6 +129,9 @@ struct SigningOptionsView: View {
 				isOn: $options.removeProvisioning,
 				temporaryValue: temporaryOptions?.removeProvisioning
 			)
+			// A development signature installs only with its profile: with an Apple Account the
+			// option can be turned off, not on.
+			.disabled(options.signingOption == .appleAccount && !options.removeProvisioning)
 		} footer: {
 			Text(.localized("Removing the provisioning file will exclude the mobileprovision file from being embedded inside of the application when signing, to help prevent any detection."))
 		}

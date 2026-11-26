@@ -4,3 +4,4 @@
 
 #include "MachOUtils.h"
 #include "iconPoc.h"
+#include "../../Plume/include/plume_bridge.h"

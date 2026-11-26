@@ -56,6 +56,14 @@ struct SettingsView: View {
 					}
 				}
                 
+				NBSection(.localized("Apple Account")) {
+					NavigationLink(destination: AppleAccountView()) {
+						Label(.localized("Apple Account"), systemImage: "person.crop.circle")
+					}
+				} footer: {
+					Text(.localized("Sign complex apps with per-target App IDs, capabilities and provisioning profiles."))
+				}
+
 				NBSection(.localized("Certificates")) {
                     
 					if let cert = selectedCertificate {

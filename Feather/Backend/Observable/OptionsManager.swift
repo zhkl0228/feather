@@ -217,12 +217,14 @@ struct Options: Codable, Equatable {
 	
 	enum SigningOption: String, Codable, CaseIterable, LocalizedDescribable {
 		case `default`
+		case appleAccount
 		case onlyModify
 //		case adhoc
 
 		var localizedDescription: String {
 			switch self {
 			case .default: .localized("Default")
+			case .appleAccount: .localized("Apple Account")
 			case .onlyModify: .localized("Modify")
 //			case .adhoc: .localized("Ad-hoc")
 			}

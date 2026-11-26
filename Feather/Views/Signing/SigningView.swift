@@ -13,6 +13,7 @@ import NimbleViews
 struct SigningView: View {
 	@Environment(\.dismiss) var dismiss
 	@StateObject private var _optionsManager = OptionsManager.shared
+	@StateObject private var _accountModel = AppleAccountViewModel.shared
 	
 	@State private var _temporaryOptions: Options = OptionsManager.shared.options
 	@State private var _temporaryCertificate: Int
@@ -20,6 +21,7 @@ struct SigningView: View {
 	@State private var _isFilePickerPresenting = false
 	@State private var _isImagePickerPresenting = false
 	@State private var _isSigning = false
+	@State private var _signingStatus = ""
 	@State private var _selectedPhoto: PhotosPickerItem? = nil
 	@State var appIcon: UIImage?
 	
@@ -64,11 +66,19 @@ struct SigningView: View {
 						.frame(height: UIDevice.current.userInterfaceIdiom == .pad ? 60 : 80)
 						.rotationEffect(.degrees(180))
 						.overlay {
-							Button {
-								_start()
-							} label: {
-								NBSheetButton(title: .localized("Start Signing"), style: .prominent)
-									.padding()
+							VStack {
+								if _isSigning {
+									Text(_signingStatus.isEmpty ? .localized("Signing…") : _signingStatus)
+										.font(.footnote)
+										.multilineTextAlignment(.center)
+										.padding(.horizontal)
+								}
+								Button {
+									_start()
+								} label: {
+									NBSheetButton(title: .localized("Start Signing"), style: .prominent)
+										.padding()
+								}
 							}
 							.buttonStyle(.plain)
 							.offset(y: UIDevice.current.userInterfaceIdiom == .pad ? -20 : -40)
@@ -192,7 +202,18 @@ extension SigningView {
 	@ViewBuilder
 	private func _cert() -> some View {
 		NBSection(.localized("Signing")) {
-			if let cert = _selectedCert() {
+			SigningOptionsView.picker(
+				.localized("Signing Type"),
+				systemImage: "signature",
+				selection: $_temporaryOptions.signingOption,
+				values: Options.SigningOption.allCases
+			)
+			if _temporaryOptions.signingOption == .appleAccount {
+				NavigationLink(destination: AppleAccountView()) {
+					Label(.localized("Apple Account"), systemImage: "person.crop.circle")
+				}
+				LabeledContent(.localized("Team"), value: _accountModel.selectedTeamDisplayName ?? .localized("Select in Settings"))
+			} else if let cert = _selectedCert() {
 				NavigationLink {
 					CertificatesView(selectedCert: $_temporaryCertificate)
 				} label: {
@@ -283,7 +304,12 @@ extension SigningView {
 			app,
 			using: _temporaryOptions,
 			icon: appIcon,
-			certificate: _selectedCert()
+			certificate: _selectedCert(),
+			progress: { message in
+				Task { @MainActor in
+					_signingStatus = message
+				}
+			}
 		) { error in
 			if let error {
 				let ok = UIAlertAction(title: .localized("Dismiss"), style: .cancel) { _ in

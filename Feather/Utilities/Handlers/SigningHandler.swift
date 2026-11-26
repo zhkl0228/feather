@@ -28,6 +28,7 @@ final class SigningHandler: NSObject {
 	// throw an error
 	var appIcon: UIImage?
 	var appCertificate: CertificatePair?
+	var progress: (String) -> Void = { _ in }
 	
 	init(app: AppInfoPresentable, options: Options = OptionsManager.shared.options) {
 		self._app = app
@@ -64,6 +65,26 @@ final class SigningHandler: NSObject {
 			throw SigningFileHandlerError.infoPlistNotFound
 		}
 		
+		// The team an Apple Account signs for; set exactly when signing with one.
+		var appleAccountTeamID: String?
+		if _options.signingOption == .appleAccount {
+			if _options.removeProvisioning {
+				throw AppleAccountSigningError.removeProvisioningUnsupported
+			}
+			if _options.appEntitlementsFile != nil {
+				throw AppleAccountSigningError.customEntitlementsUnsupported
+			}
+			let teamID = try await AppleAccountViewModel.shared.prepareSigning()
+			appleAccountTeamID = teamID
+			if
+				_options.appIdentifier == nil,
+				let oldIdentifier = infoDictionary["CFBundleIdentifier"] as? String,
+				!oldIdentifier.hasSuffix(".\(teamID)")
+			{
+				_options.appIdentifier = "\(oldIdentifier).\(teamID)"
+			}
+		}
+
 		if
 			let identifier = _options.appIdentifier,
 			let oldIdentifier = infoDictionary["CFBundleIdentifier"] as? String
@@ -103,7 +124,7 @@ final class SigningHandler: NSObject {
 		// iOS "26" (19) needs special treatment
 		try await _locateMachosAndFixupArm64eSlice(for: movedAppPath)
 		
-		if _options.mergeEntitlements && _options.appEntitlementsFile == nil {
+		if _options.signingOption == .default && _options.mergeEntitlements && _options.appEntitlementsFile == nil {
 			try await _mergeEntitlements(for: movedAppPath, with: _options)
 		}
 		
@@ -115,6 +136,12 @@ final class SigningHandler: NSObject {
 			appCertificate != nil
 		{
 			try await handler.sign()
+		} else if let appleAccountTeamID {
+			try await AppleAccountViewModel.shared.sign(
+				appAt: movedAppPath,
+				teamID: appleAccountTeamID,
+				progress: progress
+			)
 //		} else if _options.signingOption == .adhoc {
 //			try await handler.adhocSign()
 		} else if _options.signingOption == .onlyModify {

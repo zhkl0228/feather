@@ -6,3 +6,5 @@ xcuserdata/
 deps
 cert.json
 _build
+Plume/target
+Plume/Libraries

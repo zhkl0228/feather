@@ -45,8 +45,11 @@ $(PLATFORMS): deps
 	mkdir -p _build/Payload
 	cp -R _build/Applications/*.app _build/Payload/Feather.app
 	chmod -R 0755 _build/Payload/Feather.app
-	codesign --force --sign - --timestamp=none _build/Payload/Feather.app
 	cp deps/* _build/Payload/Feather.app/ || true
+	# CODE_SIGNING_ALLOWED=NO leaves the embedded Plume library unsigned: sign it before the
+	# app, whose signature then seals it (an unsigned dylib does not load on Mac Catalyst).
+	find _build/Payload/Feather.app -name "libplume_bridge.dylib" -exec codesign --force --sign - --timestamp=none {} \;
+	codesign --force --sign - --timestamp=none _build/Payload/Feather.app
 
 	mkdir -p packages
 
