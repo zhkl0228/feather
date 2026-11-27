@@ -123,13 +123,15 @@ enum FR {
 		return true
 	}
 	
-	static func movePairing(_ url: URL) {
+	/// Keeps an imported pairing file where its kind is read from: an RPPairing file (iOS 17.4
+	/// and later) apart from a lockdown pairing record, which Impactor overwrites each time it
+	/// installs Feather from a computer.
+	static func movePairing(_ url: URL) throws {
 		let fileManager = FileManager.default
-		let dest = URL.documentsDirectory.appendingPathComponent("pairingFile.plist")
+		let dest = URL(fileURLWithPath: try HeartbeatManager.pairingFileKind(atPath: url.path).path)
 		
-		try? fileManager.removeFileIfNeeded(at: dest)
-		
-		try? fileManager.copyItem(at: url, to: dest)
+		try fileManager.removeFileIfNeeded(at: dest)
+		try fileManager.copyItem(at: url, to: dest)
 		
 		HeartbeatManager.shared.start(true)
 	}

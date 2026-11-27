@@ -16,6 +16,12 @@ struct TunnelView: View {
 	@State var doesHavePairingFile = false
 	@State private var isLocalDevVpnAvailable = false
 	
+	/// The pairing file installing needs on this iOS: the RPPairing file from 17.4 on, the
+	/// lockdown pairing record before
+	private static var _neededPairingFile: String {
+		HeartbeatManager.shared.isRsd ? HeartbeatManager.rpPairingFile() : HeartbeatManager.pairingFile()
+	}
+	
 	// MARK: Body
 	var body: some View {
 		Group {
@@ -76,16 +82,21 @@ struct TunnelView: View {
 				allowedContentTypes:  [.xmlPropertyList, .plist, .mobiledevicepairing],
 				onDocumentsPicked: { urls in
 					guard let selectedFileURL = urls.first else { return }
-					FR.movePairing(selectedFileURL)
-					doesHavePairingFile = true
+					do {
+						try FR.movePairing(selectedFileURL)
+						doesHavePairingFile = FileManager.default.fileExists(atPath: Self._neededPairingFile)
+					} catch {
+						UIAlertController.showAlertWithOk(
+							title: .localized("Import Pairing File"),
+							message: String(describing: error)
+						)
+					}
 				}
 			)
 			.ignoresSafeArea()
 		}
 		.onAppear {
-			doesHavePairingFile = FileManager.default.fileExists(atPath: HeartbeatManager.pairingFile())
-				? true
-				: false
+			doesHavePairingFile = FileManager.default.fileExists(atPath: Self._neededPairingFile)
 			if let url = URL(string: "localdevvpn://") {
 				isLocalDevVpnAvailable = UIApplication.shared.canOpenURL(url)
 			} else {
