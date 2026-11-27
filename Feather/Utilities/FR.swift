@@ -44,12 +44,15 @@ enum FR {
 		}
 	}
 	
+	/// Signs `app` and, when `install` is set, installs it with idevice, which `progress` shows
+	/// step by step
 	static func signPackageFile(
 		_ app: AppInfoPresentable,
 		using options: Options,
 		icon: UIImage?,
 		certificate: CertificatePair?,
-		progress: @escaping (String) -> Void = { _ in },
+		install: Bool,
+		progress: SigningProgress,
 		completion: @escaping (Error?) -> Void
 	) {
 		Task.detached {
@@ -57,21 +60,89 @@ enum FR {
 			handler.appCertificate = certificate
 			handler.appIcon = icon
 			handler.progress = progress
+			// The route to the device is set up while the app is signed, when it is installed
+			// after: it takes a moment
+			let connecting: Task<DeviceInstaller.Connection, Error>? = install
+				? Task { try await DeviceInstaller.connect() }
+				: nil
+			await progress.begin(
+				SigningProgress.Step.steps(for: options.signingOption, install: install),
+				label: app.name ?? app.identifier ?? "app"
+			)
 			
 			do {
+				if options.signingOption == .appleAccount {
+					await progress.start(.account)
+					try await handler.prepareAccount()
+					await progress.finish(.account)
+				}
+				await progress.start(.prepare)
 				try await handler.copy()
 				try await handler.modify()
-				try? await handler.clean()
+				await progress.finish(.prepare)
+				try await handler.sign()
+				if install {
+					// Installed from where it was signed, and not kept in the library
+					guard let workingAppURL = handler.workingAppURL else {
+						throw SigningFileHandlerError.appNotFound
+					}
+					await progress.signed(workingAppURL, temporary: true)
+					try await installSigned(progress: progress, connecting: connecting)
+					await progress.discardTemporarySignedApp()
+				} else {
+					await progress.start(.save)
+					try await handler.save()
+					await progress.finish(.save)
+					if let signedAppURL = handler.signedAppURL {
+						await progress.signed(signedAppURL, temporary: false)
+					}
+					try? await handler.clean()
+				}
+				await progress.complete()
 				await MainActor.run {
 					completion(nil)
 				}
 			} catch {
-				try? await handler.clean()
+				// A signed app whose installation failed stays, to be installed again, until the
+				// signing view is closed
+				if await !progress.signedAppIsTemporary {
+					try? await handler.clean()
+				}
+				// A connection the installation did not get to use; one it used is closed already,
+				// and closing it again does nothing. Failing to connect is not this error.
+				if let connecting, let connection = try? await connecting.value {
+					DeviceInstaller.disconnect(connection)
+				}
+				await progress.fail(error)
 				await MainActor.run {
 					completion(error)
 				}
 			}
 		}
+	}
+	
+	/// Installs the app `progress`'s signing saved with idevice, through the upload and install
+	/// steps: after the signing, through the connection `connecting` makes meanwhile, or again
+	/// after a failed installation
+	static func installSigned(
+		progress: SigningProgress,
+		connecting: Task<DeviceInstaller.Connection, Error>? = nil
+	) async throws {
+		guard let appURL = await progress.signedAppURL else {
+			throw SigningFileHandlerError.appNotFound
+		}
+		let viewModel = InstallerStatusViewModel(isIdevice: true)
+		await progress.follow(viewModel)
+		await progress.start(.upload)
+		do {
+			let connection = if let connecting { try await connecting.value } else { try await DeviceInstaller.connect() }
+			try await DeviceInstaller.install(appAt: appURL, viewModel: viewModel, connection: connection)
+		} catch {
+			await progress.stopFollowing()
+			throw error
+		}
+		await progress.stopFollowing()
+		await progress.installFinished()
 	}
 	
 	static func handleCertificateFiles(

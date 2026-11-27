@@ -27,39 +27,52 @@ struct PlumeTeam: Decodable, Identifiable, Hashable {
 	let kind: String
 }
 
-enum PlumeCertificateResponse: Decodable {
-	/// The team's development certificate for Feather; `created` when Apple issued a new one.
-	case ready(p12: Data, created: Bool)
-	/// The team has as many development certificates as Apple allows.
+/// What `PlumeBridge.register` did with Apple
+enum PlumeRegistrationResponse: Decodable {
+	/// The device, App IDs, capabilities and App Groups are registered, and the team's development
+	/// certificate is ready (`created` when Apple issued a new one).
+	case ready(PlumeRegistration)
+	/// The team has as many development certificates as Apple allows: one has to be revoked first.
 	case limitReached
 
 	private enum CodingKeys: String, CodingKey {
-		case state, p12, created
+		case state
 	}
 
 	init(from decoder: Decoder) throws {
 		let container = try decoder.container(keyedBy: CodingKeys.self)
 		switch try container.decode(String.self, forKey: .state) {
 		case "ready":
-			self = .ready(
-				p12: try container.decode(Data.self, forKey: .p12),
-				created: try container.decode(Bool.self, forKey: .created)
-			)
+			self = .ready(try PlumeRegistration(from: decoder))
 		case "limitReached":
 			self = .limitReached
 		case let state:
 			throw DecodingError.dataCorruptedError(
 				forKey: .state,
 				in: container,
-				debugDescription: "Unknown certificate state: \(state)"
+				debugDescription: "Unknown registration state: \(state)"
 			)
 		}
 	}
 }
 
-struct PlumeProvisionResponse: Decodable {
+struct PlumeRegistration: Decodable {
+	let p12: Data
+	let created: Bool
 	/// How many bundles and libraries the app has to sign.
 	let targets: Int
+	/// The App IDs `PlumeBridge.downloadProfiles` takes back.
+	let appIds: [PlumeAppID]
+}
+
+struct PlumeAppID: Codable {
+	let identifier: String
+	let appIdId: String
+}
+
+struct PlumeProfilesResponse: Decodable {
+	/// How many profiles were downloaded and embedded.
+	let profiles: Int
 }
 
 struct PlumeSigningResponse: Decodable {
@@ -174,44 +187,51 @@ enum PlumeBridge {
 		try decode(plume_session_list_teams(handle), as: [PlumeTeam].self)
 	}
 
-	static func createCertificate(
-		handle: UInt64,
-		teamID: String,
-		cachedP12: Data?,
-		allowReset: Bool
-	) throws -> PlumeCertificateResponse {
-		try teamID.withCString { teamID in
-			guard let cachedP12 else {
-				return try decode(
-					plume_session_create_certificate(handle, teamID, nil, allowReset),
-					as: PlumeCertificateResponse.self
-				)
-			}
-			return try cachedP12.base64EncodedString().withCString { cachedP12 in
-				try decode(
-					plume_session_create_certificate(handle, teamID, cachedP12, allowReset),
-					as: PlumeCertificateResponse.self
-				)
-			}
-		}
-	}
-
-	static func provision(
+	static func register(
 		handle: UInt64,
 		appPath: String,
 		teamID: String,
 		deviceUDID: String,
-		deviceName: String
-	) throws -> PlumeProvisionResponse {
+		deviceName: String,
+		cachedP12: Data?,
+		allowCertificateReset: Bool
+	) throws -> PlumeRegistrationResponse {
 		try appPath.withCString { appPath in
 			try teamID.withCString { teamID in
 				try deviceUDID.withCString { deviceUDID in
 					try deviceName.withCString { deviceName in
-						try decode(
-							plume_session_provision(handle, appPath, teamID, deviceUDID, deviceName),
-							as: PlumeProvisionResponse.self
-						)
+						guard let cachedP12 else {
+							return try decode(
+								plume_session_register(handle, appPath, teamID, deviceUDID, deviceName, nil, allowCertificateReset),
+								as: PlumeRegistrationResponse.self
+							)
+						}
+						return try cachedP12.base64EncodedString().withCString { cachedP12 in
+							try decode(
+								plume_session_register(handle, appPath, teamID, deviceUDID, deviceName, cachedP12, allowCertificateReset),
+								as: PlumeRegistrationResponse.self
+							)
+						}
 					}
+				}
+			}
+		}
+	}
+
+	static func downloadProfiles(
+		handle: UInt64,
+		appPath: String,
+		teamID: String,
+		appIDs: [PlumeAppID]
+	) throws -> PlumeProfilesResponse {
+		let appIDsJSON = String(decoding: try JSONEncoder().encode(appIDs), as: UTF8.self)
+		return try appPath.withCString { appPath in
+			try teamID.withCString { teamID in
+				try appIDsJSON.withCString { appIDsJSON in
+					try decode(
+						plume_session_download_profiles(handle, appPath, teamID, appIDsJSON),
+						as: PlumeProfilesResponse.self
+					)
 				}
 			}
 		}

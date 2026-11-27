@@ -28,7 +28,14 @@ final class SigningHandler: NSObject {
 	// throw an error
 	var appIcon: UIImage?
 	var appCertificate: CertificatePair?
-	var progress: (String) -> Void = { _ in }
+	var progress: SigningProgress?
+	/// The team an Apple Account signs for; set exactly when signing with one
+	private var _appleAccountTeamID: String?
+	private var _zsignHandler: ZsignHandler?
+	/// Where the signed app is, once it is saved
+	private(set) var signedAppURL: URL?
+	/// Where the app is signed, in a directory of its own that `clean` removes
+	var workingAppURL: URL? { _movedAppPath }
 	
 	init(app: AppInfoPresentable, options: Options = OptionsManager.shared.options) {
 		self._app = app
@@ -36,6 +43,18 @@ final class SigningHandler: NSObject {
 		self._uniqueWorkDir = _fileManager.temporaryDirectory
 			.appendingPathComponent("FeatherSigning_\(_uuid)", isDirectory: true)
 		super.init()
+	}
+	
+	/// Restores the Apple Account session and gets the team to sign for, when signing with one
+	func prepareAccount() async throws {
+		guard _options.signingOption == .appleAccount else { return }
+		if _options.removeProvisioning {
+			throw AppleAccountSigningError.removeProvisioningUnsupported
+		}
+		if _options.appEntitlementsFile != nil {
+			throw AppleAccountSigningError.customEntitlementsUnsupported
+		}
+		_appleAccountTeamID = try await AppleAccountViewModel.shared.prepareSigning()
 	}
 	
 	func copy() async throws {
@@ -65,24 +84,14 @@ final class SigningHandler: NSObject {
 			throw SigningFileHandlerError.infoPlistNotFound
 		}
 		
-		// The team an Apple Account signs for; set exactly when signing with one.
-		var appleAccountTeamID: String?
-		if _options.signingOption == .appleAccount {
-			if _options.removeProvisioning {
-				throw AppleAccountSigningError.removeProvisioningUnsupported
-			}
-			if _options.appEntitlementsFile != nil {
-				throw AppleAccountSigningError.customEntitlementsUnsupported
-			}
-			let teamID = try await AppleAccountViewModel.shared.prepareSigning()
-			appleAccountTeamID = teamID
-			if
-				_options.appIdentifier == nil,
-				let oldIdentifier = infoDictionary["CFBundleIdentifier"] as? String,
-				!oldIdentifier.hasSuffix(".\(teamID)")
-			{
-				_options.appIdentifier = "\(oldIdentifier).\(teamID)"
-			}
+		// As Impactor does: an Apple Account's App IDs are the bundle IDs with the team ID added
+		if
+			let teamID = _appleAccountTeamID,
+			_options.appIdentifier == nil,
+			let oldIdentifier = infoDictionary["CFBundleIdentifier"] as? String,
+			!oldIdentifier.hasSuffix(".\(teamID)")
+		{
+			_options.appIdentifier = "\(oldIdentifier).\(teamID)"
 		}
 
 		if
@@ -130,16 +139,28 @@ final class SigningHandler: NSObject {
 		
 		let handler = ZsignHandler(appUrl: movedAppPath, options: _options, cert: appCertificate)
 		try await handler.disinject()
-		
+		_zsignHandler = handler
+	}
+	
+	/// Signs the modified app: with the certificate, or with the Apple Account
+	func sign() async throws {
+		guard let movedAppPath = _movedAppPath, let handler = _zsignHandler else {
+			throw SigningFileHandlerError.appNotFound
+		}
 		if
 			_options.signingOption == .default,
 			appCertificate != nil
 		{
+			await progress?.start(.sign)
 			try await handler.sign()
-		} else if let appleAccountTeamID {
+			if let error = handler.hadError {
+				throw error
+			}
+			await progress?.finish(.sign)
+		} else if let _appleAccountTeamID, let progress {
 			try await AppleAccountViewModel.shared.sign(
 				appAt: movedAppPath,
-				teamID: appleAccountTeamID,
+				teamID: _appleAccountTeamID,
 				progress: progress
 			)
 //		} else if _options.signingOption == .adhoc {
@@ -149,13 +170,12 @@ final class SigningHandler: NSObject {
 		} else {
 			throw SigningFileHandlerError.missingCertifcate
 		}
-		
+	}
+	
+	/// Moves the signed app to the library and adds it to the database
+	func save() async throws {
 		try await self.move()
 		try await self.addToDatabase()
-		
-		if let error = handler.hadError {
-			throw error
-		}
 	}
 	
 	func move() async throws {
@@ -170,6 +190,7 @@ final class SigningHandler: NSObject {
 		destinationURL = destinationURL.appendingPathComponent(movedAppPath.lastPathComponent)
 		
 		try _fileManager.moveItem(at: movedAppPath, to: destinationURL)
+		signedAppURL = destinationURL
 		Logger.misc.info("[\(self._uuid)] Moved App to: \(destinationURL.path)")
 		
 		try? _fileManager.removeItem(at: _uniqueWorkDir)

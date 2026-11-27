@@ -2765,6 +2765,7 @@ version = "0.1.0"
 dependencies = [
  "apple-codesign",
  "base64 0.22.1",
+ "futures",
  "p12-keystore",
  "plist",
  "plume_core",

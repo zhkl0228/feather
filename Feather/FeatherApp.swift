@@ -45,6 +45,12 @@ struct FeatherApp: App {
 				}
 				
 				UIApplication.topViewController()?.view.window?.tintColor = UIColor(Color(hex: UserDefaults.standard.string(forKey: "Feather.userTintColor") ?? "#848ef9"))
+				
+				// Signing with an Apple Account restores its session first, which takes seconds:
+				// it is done now, so the first signing does not wait for it
+				if OptionsManager.shared.options.signingOption == .appleAccount {
+					AppleAccountViewModel.shared.prewarmSigning()
+				}
 			}
 		}
 	}

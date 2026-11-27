@@ -1,13 +1,15 @@
 use crate::{respond, runtime, session_arg, string_arg, Session};
 use apple_codesign::cryptography::{InMemoryPrivateKey, PrivateKey};
 use base64::{engine::general_purpose, Engine};
+use futures::future::try_join_all;
 use p12_keystore::KeyStore;
 use plist::{Dictionary, Value};
 use plume_core::{
     developer::DeveloperSession, CertificateIdentity, MachO, MobileProvision, SettingsScope,
     SigningSettings, UnifiedSigner,
 };
-use serde::Serialize;
+use serde::{Deserialize, Serialize};
+use std::collections::{BTreeSet, HashMap};
 use std::ffi::c_char;
 use std::fs;
 use std::io::Read;
@@ -55,20 +57,36 @@ struct Target {
 
 #[derive(Serialize)]
 #[serde(tag = "state", rename_all = "camelCase")]
-enum CertificateResponse {
-    /// The team's development certificate for Feather, with its key: the cached one when Apple
-    /// still lists it, otherwise a new one (`created`).
-    Ready { p12: String, created: bool },
+enum RegistrationResponse {
     /// The team has as many development certificates as Apple allows: one has to be revoked
-    /// first, which the user has to agree to.
+    /// first, which the user has to agree to. The rest was registered, and is again when the
+    /// call is repeated.
     LimitReached,
+    #[serde(rename_all = "camelCase")]
+    Ready {
+        /// The team's development certificate for Feather, with its key: the cached one when
+        /// Apple still lists it, otherwise a new one (`created`).
+        p12: String,
+        created: bool,
+        /// How many bundles and libraries `plume_session_sign` signs.
+        targets: usize,
+        /// The App ID of each bundle that needs a profile, for `plume_session_download_profiles`.
+        app_ids: Vec<RegisteredAppId>,
+    },
+}
+
+#[derive(Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct RegisteredAppId {
+    identifier: String,
+    app_id_id: String,
 }
 
 #[derive(Serialize)]
 #[serde(rename_all = "camelCase")]
-struct ProvisionResponse {
-    /// How many bundles and libraries `plume_session_sign` signs.
-    targets: usize,
+struct ProfilesResponse {
+    /// How many profiles were downloaded and embedded.
+    profiles: usize,
 }
 
 #[derive(Serialize)]
@@ -256,7 +274,7 @@ async fn create_certificate(
     team_id: &String,
     cached_p12: Option<Vec<u8>>,
     allow_certificate_reset: bool,
-) -> Result<CertificateResponse, String> {
+) -> Result<Option<(String, bool)>, String> {
     let temporary = TemporaryDirectory(
         session
             .temporary_path
@@ -290,9 +308,7 @@ async fn create_certificate(
     .await;
     let identity = match identity {
         Ok(identity) => identity,
-        Err(_) if reset_requested && !allow_certificate_reset => {
-            return Ok(CertificateResponse::LimitReached)
-        }
+        Err(_) if reset_requested && !allow_certificate_reset => return Ok(None),
         Err(error) => {
             return Err(format!(
                 "Unable to prepare a development certificate: {error}"
@@ -303,100 +319,127 @@ async fn create_certificate(
         .p12_data
         .as_ref()
         .ok_or_else(|| "The development certificate could not be exported.".to_string())?;
-    Ok(CertificateResponse::Ready {
-        p12: general_purpose::STANDARD.encode(p12),
-        created: identity.new,
+    Ok(Some((general_purpose::STANDARD.encode(p12), identity.new)))
+}
+
+fn cached_p12_arg(cached_p12_base64: *const c_char) -> Result<Option<Vec<u8>>, String> {
+    if cached_p12_base64.is_null() {
+        return Ok(None);
+    }
+    let encoded = unsafe { string_arg(cached_p12_base64, "certificate")? };
+    general_purpose::STANDARD
+        .decode(encoded)
+        .map(Some)
+        .map_err(|_| "The saved development certificate is invalid.".to_string())
+}
+
+/// Registers a target's App ID, and the capabilities its entitlements ask for
+async fn register_app_id(
+    developer: &DeveloperSession,
+    team_id: &String,
+    target: &Target,
+) -> Result<RegisteredAppId, String> {
+    let identifier = target.identifier.as_ref().expect("validated identifier");
+    let name = target.name.as_ref().unwrap_or(identifier);
+    let app_id = developer
+        .qh_ensure_app_id(team_id, name, identifier)
+        .await
+        .map_err(|error| format!("Unable to register App ID {identifier}: {error}"))?;
+    // As Impactor does: only a binary that carries entitlements asks for capabilities and
+    // App Groups. An unsigned one gets what its App ID has on the developer portal, through
+    // its profile.
+    if let Some(entitlements) = &target.entitlements {
+        developer
+            .v1_request_capabilities_for_entitlements(team_id, identifier, entitlements)
+            .await
+            .map_err(|error| format!("Unable to enable capabilities for {identifier}: {error}"))?;
+    }
+    Ok(RegisteredAppId {
+        identifier: identifier.clone(),
+        app_id_id: app_id.app_id_id,
     })
 }
 
-#[no_mangle]
-pub extern "C" fn plume_session_create_certificate(
-    handle: u64,
-    team_id: *const c_char,
-    cached_p12_base64: *const c_char,
-    allow_certificate_reset: bool,
-) -> *mut c_char {
-    respond(std::panic::AssertUnwindSafe(|| {
-        let session = unsafe { session_arg(handle)? };
-        let team_id = unsafe { string_arg(team_id, "team ID")? }.to_string();
-        let cached_p12 = if cached_p12_base64.is_null() {
-            None
-        } else {
-            let encoded = unsafe { string_arg(cached_p12_base64, "certificate")? };
-            Some(
-                general_purpose::STANDARD
-                    .decode(encoded)
-                    .map_err(|_| "The saved development certificate is invalid.".to_string())?,
-            )
-        };
-        let state = session.state();
-        let developer = state
-            .developer
-            .as_ref()
-            .ok_or_else(|| "Sign in to an Apple Account first.".to_string())?;
-        runtime().block_on(create_certificate(
-            session,
-            developer,
-            &team_id,
-            cached_p12,
-            allow_certificate_reset,
-        ))
-    }))
-}
-
+/// Registers the App Groups the targets' entitlements list, `<group>.<team>`, and each such
+/// target's own `group.<identifier>.<team>`, and assigns them to the targets' App IDs. A group
+/// several targets share is registered once: two requests adding it would race.
 async fn register_app_groups(
     developer: &DeveloperSession,
     team_id: &String,
-    identifier: &String,
-    app_id_id: &String,
-    entitlements: &Dictionary,
+    targets: &[&Target],
+    app_ids: &[RegisteredAppId],
 ) -> Result<(), String> {
-    let groups = entitlements
-        .get("com.apple.security.application-groups")
-        .and_then(Value::as_array)
-        .map(|groups| {
-            groups
-                .iter()
-                .filter_map(Value::as_string)
-                .map(str::to_string)
-                .collect::<Vec<_>>()
-        })
-        .unwrap_or_default();
-    if groups.is_empty() {
-        return Ok(());
-    }
-    let mut group_ids = Vec::with_capacity(groups.len() + 1);
-    for group in groups {
-        if !group.starts_with("group.") {
-            return Err(format!("Invalid App Group identifier: {group}."));
+    let mut assignments = Vec::new();
+    for (target, app_id) in targets.iter().zip(app_ids) {
+        let Some(entitlements) = &target.entitlements else {
+            continue;
+        };
+        let groups = entitlements
+            .get("com.apple.security.application-groups")
+            .and_then(Value::as_array)
+            .map(|groups| {
+                groups
+                    .iter()
+                    .filter_map(Value::as_string)
+                    .collect::<Vec<_>>()
+            })
+            .unwrap_or_default();
+        if groups.is_empty() {
+            continue;
         }
-        let group_name = format!("{group}.{team_id}");
-        let registered = developer
-            .qh_ensure_app_group(team_id, &group_name, &group_name)
-            .await
-            .map_err(|error| format!("Unable to register App Group {group_name}: {error}"))?;
-        group_ids.push(registered.application_group);
+        let mut names = Vec::with_capacity(groups.len() + 1);
+        for group in groups {
+            if !group.starts_with("group.") {
+                return Err(format!("Invalid App Group identifier: {group}."));
+            }
+            names.push(format!("{group}.{team_id}"));
+        }
+        names.push(format!("group.{}.{team_id}", app_id.identifier));
+        assignments.push((app_id, names));
     }
-    let default_group = format!("group.{identifier}.{team_id}");
-    let registered = developer
-        .qh_ensure_app_group(team_id, &default_group, &default_group)
-        .await
-        .map_err(|error| format!("Unable to register App Group {default_group}: {error}"))?;
-    group_ids.push(registered.application_group);
-    developer
-        .qh_assign_app_group(team_id, app_id_id, &group_ids)
-        .await
-        .map_err(|error| format!("Unable to assign App Groups to {identifier}: {error}"))?;
+    let unique: BTreeSet<&String> = assignments.iter().flat_map(|(_, names)| names).collect();
+    let registered: HashMap<&String, String> =
+        try_join_all(unique.into_iter().map(|name| async move {
+            let group = developer
+                .qh_ensure_app_group(team_id, name, name)
+                .await
+                .map_err(|error| format!("Unable to register App Group {name}: {error}"))?;
+            Ok::<_, String>((name, group.application_group))
+        }))
+        .await?
+        .into_iter()
+        .collect();
+    try_join_all(assignments.iter().map(|(app_id, names)| {
+        let group_ids: Vec<String> = names.iter().map(|name| registered[name].clone()).collect();
+        async move {
+            developer
+                .qh_assign_app_group(team_id, &app_id.app_id_id, &group_ids)
+                .await
+                .map_err(|error| {
+                    format!(
+                        "Unable to assign App Groups to {}: {error}",
+                        app_id.identifier
+                    )
+                })
+        }
+    }))
+    .await?;
     Ok(())
 }
 
+/// Checks the team's development certificate and registers this device and every target's
+/// App ID, capabilities and App Groups with Apple. The certificate, the device and the App IDs
+/// do not depend on each other and are done at the same time; the profiles, which list the
+/// certificate and the device, come after, from `plume_session_download_profiles`.
 #[no_mangle]
-pub extern "C" fn plume_session_provision(
+pub extern "C" fn plume_session_register(
     handle: u64,
     app_path: *const c_char,
     team_id: *const c_char,
     device_udid: *const c_char,
     device_name: *const c_char,
+    cached_p12_base64: *const c_char,
+    allow_certificate_reset: bool,
 ) -> *mut c_char {
     respond(std::panic::AssertUnwindSafe(|| {
         let session = unsafe { session_arg(handle)? };
@@ -404,87 +447,131 @@ pub extern "C" fn plume_session_provision(
         let team_id = unsafe { string_arg(team_id, "team ID")? }.to_string();
         let device_udid = unsafe { string_arg(device_udid, "device UDID")? }.to_string();
         let device_name = unsafe { string_arg(device_name, "device name")? }.to_string();
+        let cached_p12 = cached_p12_arg(cached_p12_base64)?;
         let targets = collect_targets(&app_path)?;
+        let profiled: Vec<&Target> = targets
+            .iter()
+            .filter(|target| target.kind.needs_profile())
+            .collect();
         let state = session.state();
         let developer = state
             .developer
             .as_ref()
             .ok_or_else(|| "Sign in to an Apple Account first.".to_string())?;
         runtime().block_on(async {
-            developer
-                .qh_ensure_device(&team_id, &device_name, &device_udid)
-                .await
-                .map_err(|error| format!("Unable to register this device: {error}"))?;
-
-            for target in targets.iter().filter(|target| target.kind.needs_profile()) {
-                let identifier = target.identifier.as_ref().expect("validated identifier");
-                let name = target.name.as_ref().unwrap_or(identifier);
-                let app_id = developer
-                    .qh_ensure_app_id(&team_id, name, identifier)
+            let certificate = create_certificate(
+                session,
+                developer,
+                &team_id,
+                cached_p12,
+                allow_certificate_reset,
+            );
+            let device = async {
+                developer
+                    .qh_ensure_device(&team_id, &device_name, &device_udid)
                     .await
-                    .map_err(|error| format!("Unable to register App ID {identifier}: {error}"))?;
-                // As Impactor does: only a binary that carries entitlements asks for
-                // capabilities and App Groups. An unsigned one gets what its App ID has on the
-                // developer portal, through the profile below.
-                if let Some(entitlements) = &target.entitlements {
-                    developer
-                        .v1_request_capabilities_for_entitlements(
-                            &team_id,
-                            identifier,
-                            entitlements,
-                        )
-                        .await
-                        .map_err(|error| {
-                            format!("Unable to enable capabilities for {identifier}: {error}")
-                        })?;
-                    register_app_groups(developer, &team_id, identifier, &app_id.app_id_id, entitlements)
-                        .await?;
-                }
-
-                let profile = developer
-                    .qh_get_profile(&team_id, &app_id.app_id_id)
-                    .await
-                    .map_err(|error| {
-                        format!("Unable to download a profile for {identifier}: {error}")
-                    })?
-                    .provisioning_profile;
-                let provision =
-                    MobileProvision::load_with_bytes(profile.encoded_profile.as_ref().to_vec())
-                        .map_err(|error| {
-                            format!("Invalid provisioning profile for {identifier}: {error}")
-                        })?;
-                if provision.bundle_id().as_deref() != Some(identifier.as_str()) {
-                    return Err(format!(
-                        "Apple returned a profile that does not match {identifier}."
-                    ));
-                }
-                for key in target.entitlements.iter().flat_map(Dictionary::keys) {
-                    if matches!(
-                        key.as_str(),
-                        "application-identifier"
-                            | "com.apple.developer.team-identifier"
-                            | "keychain-access-groups"
-                    ) {
-                        continue;
-                    }
-                    if !provision.entitlements().contains_key(key) {
-                        return Err(format!(
-                            "The profile for {identifier} is missing the required entitlement {key}."
-                        ));
-                    }
-                }
-                fs::write(
-                    target.path.join("embedded.mobileprovision"),
-                    profile.encoded_profile.as_ref(),
-                )
-                .map_err(|error| error.to_string())?;
-            }
-
-            Ok(ProvisionResponse {
+                    .map_err(|error| format!("Unable to register this device: {error}"))
+            };
+            let app_ids = try_join_all(
+                profiled
+                    .iter()
+                    .map(|target| register_app_id(developer, &team_id, target)),
+            );
+            let (certificate, device, app_ids) = futures::join!(certificate, device, app_ids);
+            device?;
+            let app_ids = app_ids?;
+            let Some((p12, created)) = certificate? else {
+                return Ok(RegistrationResponse::LimitReached);
+            };
+            register_app_groups(developer, &team_id, &profiled, &app_ids).await?;
+            Ok(RegistrationResponse::Ready {
+                p12,
+                created,
                 targets: targets.len(),
+                app_ids,
             })
         })
     }))
+}
+
+/// Downloads every target's profile, all at once, checks it is the target's and holds the
+/// entitlements the target's binary carries, and embeds it. A profile is downloaded on every
+/// signing: it has what the App ID has on the developer portal now.
+#[no_mangle]
+pub extern "C" fn plume_session_download_profiles(
+    handle: u64,
+    app_path: *const c_char,
+    team_id: *const c_char,
+    app_ids_json: *const c_char,
+) -> *mut c_char {
+    respond(std::panic::AssertUnwindSafe(|| {
+        let session = unsafe { session_arg(handle)? };
+        let app_path = PathBuf::from(unsafe { string_arg(app_path, "app path")? });
+        let team_id = unsafe { string_arg(team_id, "team ID")? }.to_string();
+        let app_ids: Vec<RegisteredAppId> =
+            serde_json::from_str(unsafe { string_arg(app_ids_json, "App IDs")? })
+                .map_err(|error| format!("Invalid App IDs: {error}"))?;
+        let targets = collect_targets(&app_path)?;
+        let state = session.state();
+        let developer = state
+            .developer
+            .as_ref()
+            .ok_or_else(|| "Sign in to an Apple Account first.".to_string())?;
+        let profiles = runtime().block_on(try_join_all(
+            targets
+                .iter()
+                .filter(|target| target.kind.needs_profile())
+                .map(|target| download_profile(developer, &team_id, target, &app_ids)),
+        ))?;
+        Ok(ProfilesResponse {
+            profiles: profiles.len(),
+        })
+    }))
+}
+
+async fn download_profile(
+    developer: &DeveloperSession,
+    team_id: &String,
+    target: &Target,
+    app_ids: &[RegisteredAppId],
+) -> Result<(), String> {
+    let identifier = target.identifier.as_ref().expect("validated identifier");
+    let app_id = app_ids
+        .iter()
+        .find(|app_id| &app_id.identifier == identifier)
+        .ok_or_else(|| format!("No App ID was registered for {identifier}."))?;
+    let profile = developer
+        .qh_get_profile(team_id, &app_id.app_id_id)
+        .await
+        .map_err(|error| format!("Unable to download a profile for {identifier}: {error}"))?
+        .provisioning_profile;
+    let provision = MobileProvision::load_with_bytes(profile.encoded_profile.as_ref().to_vec())
+        .map_err(|error| format!("Invalid provisioning profile for {identifier}: {error}"))?;
+    if provision.bundle_id().as_deref() != Some(identifier.as_str()) {
+        return Err(format!(
+            "Apple returned a profile that does not match {identifier}."
+        ));
+    }
+    for key in target.entitlements.iter().flat_map(Dictionary::keys) {
+        if matches!(
+            key.as_str(),
+            "application-identifier"
+                | "com.apple.developer.team-identifier"
+                | "keychain-access-groups"
+        ) {
+            continue;
+        }
+        if !provision.entitlements().contains_key(key) {
+            return Err(format!(
+                "The profile for {identifier} is missing the required entitlement {key}."
+            ));
+        }
+    }
+    fs::write(
+        target.path.join("embedded.mobileprovision"),
+        profile.encoded_profile.as_ref(),
+    )
+    .map_err(|error| error.to_string())
 }
 
 /// The certificate (DER) and its PKCS#8 key (DER) in the P12 that `create_certificate`

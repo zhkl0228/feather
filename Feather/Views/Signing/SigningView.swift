@@ -20,8 +20,8 @@ struct SigningView: View {
 	@State private var _isAltPickerPresenting = false
 	@State private var _isFilePickerPresenting = false
 	@State private var _isImagePickerPresenting = false
-	@State private var _isSigning = false
-	@State private var _signingStatus = ""
+	@StateObject private var _progress = SigningProgress()
+	@AppStorage("Feather.installationMethod") private var _installationMethod: Int = 0
 	@State private var _selectedPhoto: PhotosPickerItem? = nil
 	@State var appIcon: UIImage?
 	
@@ -52,39 +52,11 @@ struct SigningView: View {
 				_customizationOptions(for: app)
 				_cert()
 				_customizationProperties(for: app)
-				
-				// horrible
-				Rectangle()
-					.foregroundStyle(.clear)
-					.frame(height: 30)
-					.listRowBackground(EmptyView())
 			}
-			.overlay {
-				VStack(spacing: 0) {
-					Spacer()
-					NBVariableBlurView()
-						.frame(height: UIDevice.current.userInterfaceIdiom == .pad ? 60 : 80)
-						.rotationEffect(.degrees(180))
-						.overlay {
-							VStack {
-								if _isSigning {
-									Text(_signingStatus.isEmpty ? .localized("Signing…") : _signingStatus)
-										.font(.footnote)
-										.multilineTextAlignment(.center)
-										.padding(.horizontal)
-								}
-								Button {
-									_start()
-								} label: {
-									NBSheetButton(title: .localized("Start Signing"), style: .prominent)
-										.padding()
-								}
-							}
-							.buttonStyle(.plain)
-							.offset(y: UIDevice.current.userInterfaceIdiom == .pad ? -20 : -40)
-						}
-				}
-				.ignoresSafeArea(edges: .bottom)
+			// Its own room below the form, on any screen: an overlay at a fixed offset covered
+			// the form's last rows on some
+			.safeAreaInset(edge: .bottom) {
+				_bottomBar()
 			}
 
 			.toolbar {
@@ -126,10 +98,25 @@ struct SigningView: View {
 					}
 				}
 			}
-			.disabled(_isSigning)
-			.animation(.smooth, value: _isSigning)
+			.disabled(_progress.isRunning)
+			.animation(.smooth, value: _progress.isRunning)
+			.animation(.smooth, value: _progress.failure)
+		}
+		.onChange(of: _temporaryOptions.signingOption) { option in
+			if option == .appleAccount {
+				_accountModel.prewarmSigning()
+			}
+		}
+		.onDisappear {
+			// A signed app whose installation failed, and was not tried again, is given up on
+			_progress.discardTemporarySignedApp()
 		}
 		.onAppear {
+			// The Apple Account session is restored while the options are chosen: it takes seconds
+			if _temporaryOptions.signingOption == .appleAccount {
+				_accountModel.prewarmSigning()
+			}
+
 			// ppq protection
 			if
 				_optionsManager.options.ppqProtection,
@@ -210,9 +197,25 @@ extension SigningView {
 			)
 			if _temporaryOptions.signingOption == .appleAccount {
 				NavigationLink(destination: AppleAccountView()) {
-					Label(.localized("Apple Account"), systemImage: "person.crop.circle")
+					LabeledContent {
+						Text(_accountModel.hasSavedAccount ? _accountModel.email : .localized("Not Signed In"))
+					} label: {
+						Label(.localized("Apple Account"), systemImage: "person.crop.circle")
+					}
 				}
 				LabeledContent(.localized("Team"), value: _accountModel.selectedTeamDisplayName ?? .localized("Select in Settings"))
+				if let error = _accountModel.preparationError {
+					Label(error, systemImage: "exclamationmark.triangle.fill")
+						.font(.footnote)
+						.foregroundStyle(.red)
+				} else if _accountModel.hasSavedAccount && !_accountModel.isAuthenticated {
+					HStack(spacing: 8) {
+						ProgressView()
+						Text(.localized("Restoring the Apple Account session…"))
+							.font(.footnote)
+							.foregroundStyle(.secondary)
+					}
+				}
 			} else if let cert = _selectedCert() {
 				NavigationLink {
 					CertificatesView(selectedCert: $_temporaryCertificate)
@@ -282,59 +285,140 @@ extension SigningView {
 	}
 }
 
-// MARK: - Extension: View (import)
+// MARK: - Extension: View (signing)
 extension SigningView {
-	private func _start() {
-		guard
-			_selectedCert() != nil || _temporaryOptions.signingOption != .default
-		else {
-			UIAlertController.showAlertWithOk(
-				title: .localized("No Certificate"),
-				message: .localized("Please go to settings and import a valid certificate"),
-				isCancel: true
-			)
-			return
+	/// Below the form: the start button, then the signing's progress, and what to do when it failed
+	@ViewBuilder
+	private func _bottomBar() -> some View {
+		VStack(spacing: 12) {
+			if _progress.startedAt != nil {
+				SigningProgressView(progress: _progress)
+					.padding(14)
+					.frame(maxWidth: .infinity, alignment: .leading)
+					.background(
+						RoundedRectangle(cornerRadius: 16, style: .continuous)
+							.fill(Color(UIColor.secondarySystemGroupedBackground))
+					)
+			}
+			if let failure = _progress.failure {
+				HStack(spacing: 12) {
+					Button {
+						UIPasteboard.general.string = failure
+					} label: {
+						NBSheetButton(title: .localized("Copy Error"))
+					}
+					Button {
+						_retry()
+					} label: {
+						NBSheetButton(title: .localized("Retry"), style: .prominent)
+					}
+				}
+			} else if _progress.startedAt == nil {
+				Toggle(.localized("Install After Signing"), isOn: $_temporaryOptions.post_installAppAfterSigned)
+					.font(.subheadline)
+				if let blocker = _startBlocker {
+					Text(blocker)
+						.font(.footnote)
+						.foregroundStyle(.secondary)
+						.multilineTextAlignment(.center)
+				}
+				Button {
+					_start()
+				} label: {
+					NBSheetButton(
+						title: _temporaryOptions.post_installAppAfterSigned ? .localized("Sign and Install") : .localized("Start Signing"),
+						style: .prominent
+					)
+				}
+				.disabled(_startBlocker != nil)
+			}
 		}
-
-		let generator = UIImpactFeedbackGenerator(style: .light)
-		generator.impactOccurred()
-		_isSigning = true
-		
+		.buttonStyle(.plain)
+		.padding(.horizontal)
+		.padding(.vertical, 10)
+		.background(.bar)
+	}
+	
+	/// Why signing cannot start with these options, which shows above the start button
+	private var _startBlocker: String? {
+		switch _temporaryOptions.signingOption {
+		case .default:
+			_selectedCert() == nil ? .localized("Import a certificate in Settings to sign with it.") : nil
+		case .appleAccount:
+			if !_accountModel.hasSavedAccount {
+				.localized("Sign in to an Apple Account to sign with it.")
+			} else if _accountModel.selectedTeamID == nil {
+				.localized("Select a team for the Apple Account.")
+			} else {
+				nil
+			}
+		case .onlyModify:
+			nil
+		}
+	}
+	
+	/// Whether the app is installed here after signing, with idevice: an installation with the
+	/// server method goes on in the library's install sheet
+	private var _installsInPlace: Bool {
+		_temporaryOptions.post_installAppAfterSigned && _installationMethod == 1
+	}
+	
+	private func _start() {
+		UIImpactFeedbackGenerator(style: .light).impactOccurred()
+		let installsInPlace = _installsInPlace
 		FR.signPackageFile(
 			app,
 			using: _temporaryOptions,
 			icon: appIcon,
 			certificate: _selectedCert(),
-			progress: { message in
-				Task { @MainActor in
-					_signingStatus = message
-				}
-			}
+			install: installsInPlace,
+			progress: _progress
 		) { error in
-			if let error {
-				let ok = UIAlertAction(title: .localized("Dismiss"), style: .cancel) { _ in
-					dismiss()
+			_finished(error, installedInPlace: installsInPlace)
+		}
+	}
+	
+	/// Tries again: only the installation, when the signing succeeded and the installation failed
+	private func _retry() {
+		guard _progress.signedAppURL != nil, _installsInPlace else {
+			_start()
+			return
+		}
+		let progress = _progress
+		progress.beginInstallAgain()
+		Task {
+			do {
+				try await FR.installSigned(progress: progress)
+				progress.discardTemporarySignedApp()
+				progress.complete()
+				_finished(nil, installedInPlace: true)
+			} catch {
+				progress.fail(error)
+				_finished(error, installedInPlace: true)
+			}
+		}
+	}
+	
+	private func _finished(_ error: Error?, installedInPlace: Bool) {
+		guard error == nil else {
+			UINotificationFeedbackGenerator().notificationOccurred(.error)
+			return
+		}
+		UINotificationFeedbackGenerator().notificationOccurred(.success)
+		if
+			_temporaryOptions.post_deleteAppAfterSigned,
+			!app.isSigned
+		{
+			Storage.shared.deleteApp(for: app)
+		}
+		let installsInLibrary = _temporaryOptions.post_installAppAfterSigned && !installedInPlace
+		// A moment to see that it is done, and how long it took
+		DispatchQueue.main.asyncAfter(deadline: .now() + 1.0) {
+			dismiss()
+			if installsInLibrary {
+				DispatchQueue.main.asyncAfter(deadline: .now() + 0.4) {
+					NotificationCenter.default.post(name: Notification.Name("Feather.installApp"), object: nil)
 				}
-				
-				UIAlertController.showAlert(
-					title: "Error",
-					message: error.localizedDescription,
-					actions: [ok]
-				)
-			} else {
-				if
-					_temporaryOptions.post_deleteAppAfterSigned,
-					!app.isSigned
-				{
-					Storage.shared.deleteApp(for: app)
-				}
-				
-				if _temporaryOptions.post_installAppAfterSigned {
-					DispatchQueue.main.asyncAfter(deadline: .now() + 0.4) {
-						NotificationCenter.default.post(name: Notification.Name("Feather.installApp"), object: nil)
-					}
-				}
-				dismiss()
 			}
 		}
 	}

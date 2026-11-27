@@ -18,8 +18,9 @@ char *plume_session_verify_sms_2fa(uint64_t handle, const char *code);
 char *plume_session_finish_login(uint64_t handle);
 char *plume_session_list_teams(uint64_t handle);
 // cached_p12_base64 is the team's saved certificate, or NULL when there is none.
-char *plume_session_create_certificate(uint64_t handle, const char *team_id, const char *cached_p12_base64, bool allow_certificate_reset);
-char *plume_session_provision(uint64_t handle, const char *app_path, const char *team_id, const char *device_udid, const char *device_name);
+char *plume_session_register(uint64_t handle, const char *app_path, const char *team_id, const char *device_udid, const char *device_name, const char *cached_p12_base64, bool allow_certificate_reset);
+// app_ids_json is the appIds plume_session_register returned.
+char *plume_session_download_profiles(uint64_t handle, const char *app_path, const char *team_id, const char *app_ids_json);
 char *plume_session_sign(const char *app_path, const char *p12_base64);
 void plume_session_free(uint64_t handle);
 void plume_string_free(char *value);

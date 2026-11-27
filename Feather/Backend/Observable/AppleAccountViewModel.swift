@@ -12,6 +12,10 @@ final class AppleAccountViewModel: ObservableObject {
 	@Published var password = ""
 	@Published var verificationCode = ""
 	@Published private(set) var isAuthenticated = false
+	/// Whether a signed-in account is saved, whose session can be restored
+	@Published private(set) var hasSavedAccount = false
+	/// Why preparing for a signing ahead of it (`prewarmSigning`) failed
+	@Published private(set) var preparationError: String?
 	@Published private(set) var isBusy = false
 	@Published private(set) var status = ""
 	@Published private(set) var teams: [PlumeTeam] = []
@@ -37,7 +41,11 @@ final class AppleAccountViewModel: ObservableObject {
 	}
 
 	private var handle: UInt64?
+	/// When the teams were last loaded, which also showed that the session is good
+	private var teamsLoadedAt: Date?
 	private var restoring: Task<Void, Error>?
+	/// `prepareSigning`'s work, started ahead of a signing by `prewarmSigning`
+	private var preparation: (task: Task<String, Error>, startedAt: Date)?
 
 	init() {
 		// The saved account and team show before the session is restored, which needs the network
@@ -46,6 +54,7 @@ final class AppleAccountViewModel: ObservableObject {
 			if let account = try AppleAccountKeychain.loadAccount() {
 				email = account.email
 				selectedTeamID = account.selectedTeamID
+				hasSavedAccount = true
 			}
 		} catch {
 			self.error = error.localizedDescription
@@ -107,6 +116,7 @@ final class AppleAccountViewModel: ObservableObject {
 			PlumeBridge.freeSession(handle)
 		}
 		handle = nil
+		teamsLoadedAt = nil
 		isAuthenticated = false
 	}
 
@@ -183,6 +193,9 @@ final class AppleAccountViewModel: ObservableObject {
 		teams = []
 		selectedTeamID = nil
 		email = ""
+		hasSavedAccount = false
+		preparation = nil
+		preparationError = nil
 		status = ""
 		error = nil
 		do {
@@ -236,6 +249,7 @@ final class AppleAccountViewModel: ObservableObject {
 				guard let secret = response.session else { throw PlumeBridgeError.missingValue }
 				let account = AppleAccountSecret(email: email, adsid: secret.adsid, token: secret.token, selectedTeamID: selectedTeamID)
 				try AppleAccountKeychain.saveAccount(account)
+				hasSavedAccount = true
 				isAuthenticated = true
 				needs2FA = false
 				status = .localized("Loading developer teams.")
@@ -251,6 +265,7 @@ final class AppleAccountViewModel: ObservableObject {
 	private func loadTeams() async throws {
 		guard let handle else { return }
 		teams = try await run { try PlumeBridge.listTeams(handle: handle) }
+		teamsLoadedAt = .now
 		if selectedTeamID == nil || !teams.contains(where: { $0.id == selectedTeamID }) {
 			selectedTeamID = teams.count == 1 ? teams[0].id : nil
 		}
@@ -260,10 +275,48 @@ final class AppleAccountViewModel: ObservableObject {
 		selectedTeamID = teamID
 	}
 
-	/// Makes sure the Apple Account can sign, as Impactor does before every signing: the saved
-	/// session is restored, or the one in memory checked by listing its teams again (a session
-	/// Apple no longer accepts is dropped, and the error says so). Returns the team to sign for.
+	/// How long a session Apple answered is used without asking Apple again; a signing that
+	/// fails asks again
+	private static let sessionCheckValidity: TimeInterval = 30 * 60
+
+	/// Starts what `prepareSigning` does ahead of a signing, at launch and while its options are
+	/// chosen: restoring the session takes seconds, which then pass before the signing starts. A
+	/// preparation still good is not started again.
+	func prewarmSigning() {
+		guard hasSavedAccount else { return }
+		if let preparation, Date.now.timeIntervalSince(preparation.startedAt) < Self.sessionCheckValidity {
+			return
+		}
+		preparationError = nil
+		let task = Task { try await _prepareSigning() }
+		preparation = (task, .now)
+		Task {
+			do {
+				_ = try await task.value
+			} catch {
+				preparationError = error.localizedDescription
+			}
+		}
+	}
+
+	/// Restores the session, or checks the one in memory, and returns the team to sign for. A
+	/// `prewarmSigning` still good is used instead, when it succeeded.
 	func prepareSigning() async throws -> String {
+		if let preparation {
+			self.preparation = nil
+			if Date.now.timeIntervalSince(preparation.startedAt) < Self.sessionCheckValidity, let teamID = try? await preparation.task.value {
+				return teamID
+			}
+		}
+		preparationError = nil
+		return try await _prepareSigning()
+	}
+
+	/// Makes sure the Apple Account can sign, as Impactor does before every signing: the saved
+	/// session is restored, or the one in memory checked by listing its teams again unless Apple
+	/// answered it within `sessionCheckValidity` (a session Apple no longer accepts is dropped,
+	/// and the error says so). Returns the team to sign for.
+	private func _prepareSigning() async throws -> String {
 		if handle == nil {
 			do {
 				try await restoreSession()
@@ -273,6 +326,10 @@ final class AppleAccountViewModel: ObservableObject {
 			guard handle != nil else {
 				throw AppleAccountSigningError.signInRequired
 			}
+		} else if let teamsLoadedAt, Date.now.timeIntervalSince(teamsLoadedAt) < Self.sessionCheckValidity {
+			// Apple answered this session a short while ago: signing again soon after does not
+			// wait for it to answer once more
+			guard isAuthenticated else { throw AppleAccountSigningError.signInRequired }
 		} else {
 			guard isAuthenticated else { throw AppleAccountSigningError.signInRequired }
 			guard !isBusy else { throw AppleAccountSigningError.operationInProgress }
@@ -289,7 +346,9 @@ final class AppleAccountViewModel: ObservableObject {
 		return selectedTeamID
 	}
 
-	func sign(appAt appURL: URL, teamID: String, progress: @escaping (String) -> Void) async throws {
+	/// Registers the app's targets with Apple, downloads their profiles and signs them, which
+	/// `progress` shows step by step
+	func sign(appAt appURL: URL, teamID: String, progress: SigningProgress) async throws {
 		guard !isBusy else { throw AppleAccountSigningError.operationInProgress }
 		isBusy = true
 		defer { isBusy = false }
@@ -297,49 +356,92 @@ final class AppleAccountViewModel: ObservableObject {
 			throw AppleAccountSigningError.signInRequired
 		}
 		let udid = try AppleDeviceIdentity.udid()
-		progress(.localized("Checking the development certificate with Apple."))
-		let p12 = try await developmentCertificate(handle: handle, teamID: teamID)
 		let deviceName = UIDevice.current.name
-		progress(.localized("Registering this device, App IDs, capabilities, App Groups and profiles with Apple."))
-		let provision = try await run {
-			try PlumeBridge.provision(
+		// A session that failed here may be what failed: the next signing asks Apple about it
+		var succeeded = false
+		defer {
+			if !succeeded {
+				teamsLoadedAt = nil
+			}
+		}
+		
+		progress.start(.register)
+		let registration = try await register(
+			handle: handle,
+			appURL: appURL,
+			teamID: teamID,
+			udid: udid,
+			deviceName: deviceName
+		)
+		progress.finish(.register, detail: .localized("%d App IDs", arguments: registration.appIds.count))
+		
+		progress.start(.profiles, detail: .localized("%d profiles", arguments: registration.appIds.count))
+		_ = try await run {
+			try PlumeBridge.downloadProfiles(
 				handle: handle,
 				appPath: appURL.path,
 				teamID: teamID,
-				deviceUDID: udid,
-				deviceName: deviceName
+				appIDs: registration.appIds
 			)
 		}
-		progress(.localized("Signing %d targets in dependency order.", arguments: provision.targets))
+		progress.finish(.profiles)
+		
+		progress.start(.sign, detail: .localized("%d targets", arguments: registration.targets))
 		_ = try await run {
-			try PlumeBridge.sign(appPath: appURL.path, p12: p12)
+			try PlumeBridge.sign(appPath: appURL.path, p12: registration.p12)
 		}
+		progress.finish(.sign)
+		succeeded = true
 	}
 }
 
 extension AppleAccountViewModel {
-	/// The team's development certificate: the saved one while Apple still lists it (it is
-	/// checked on every signing, as it can be revoked or expire), otherwise a new one.
-	private func developmentCertificate(handle: UInt64, teamID: String) async throws -> Data {
+	/// Checks the team's development certificate (the saved one while Apple still lists it, as it
+	/// can be revoked or expire; otherwise a new one, saved) and registers the device and the
+	/// app's App IDs. A team at Apple's certificate limit gets a new one only once the user
+	/// agrees to revoke one.
+	private func register(
+		handle: UInt64,
+		appURL: URL,
+		teamID: String,
+		udid: String,
+		deviceName: String
+	) async throws -> PlumeRegistration {
 		let cached = try AppleAccountKeychain.loadCertificate(teamID: teamID)
 		var response = try await run {
-			try PlumeBridge.createCertificate(handle: handle, teamID: teamID, cachedP12: cached, allowReset: false)
+			try PlumeBridge.register(
+				handle: handle,
+				appPath: appURL.path,
+				teamID: teamID,
+				deviceUDID: udid,
+				deviceName: deviceName,
+				cachedP12: cached,
+				allowCertificateReset: false
+			)
 		}
 		if case .limitReached = response {
 			guard await confirmCertificateReset() else {
 				throw AppleAccountSigningError.certificateResetDeclined
 			}
 			response = try await run {
-				try PlumeBridge.createCertificate(handle: handle, teamID: teamID, cachedP12: cached, allowReset: true)
+				try PlumeBridge.register(
+					handle: handle,
+					appPath: appURL.path,
+					teamID: teamID,
+					deviceUDID: udid,
+					deviceName: deviceName,
+					cachedP12: cached,
+					allowCertificateReset: true
+				)
 			}
 		}
-		guard case let .ready(p12, created) = response else {
+		guard case let .ready(registration) = response else {
 			throw PlumeBridgeError.invalidResponse
 		}
-		if created {
-			try AppleAccountKeychain.saveCertificate(p12, teamID: teamID)
+		if registration.created {
+			try AppleAccountKeychain.saveCertificate(registration.p12, teamID: teamID)
 		}
-		return p12
+		return registration
 	}
 
 	private func confirmCertificateReset() async -> Bool {
