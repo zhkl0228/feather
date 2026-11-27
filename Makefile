@@ -5,7 +5,7 @@ PLATFORMS := iphoneos maccatalyst
 TMP := $(TMPDIR)/$(NAME)
 CERT_JSON_URL := https://backloop.dev/pack.json
 
-.PHONY: all clean deps $(PLATFORMS)
+.PHONY: all clean deps idevice $(PLATFORMS)
 
 all: $(PLATFORMS)
 
@@ -24,7 +24,12 @@ deps:
 	jq -r '.info.domains.commonName' cert.json > deps/commonName.txt
 
 
-$(PLATFORMS): deps
+# IDeviceKitten's IDevice.xcframework, built from its idevice submodule: Swift Package
+# Manager reads it before Xcode builds anything, so it is built first
+idevice:
+	IDeviceKitten/build-xcframework.sh
+
+$(PLATFORMS): deps idevice
 	rm -rf _build
 
 	@if [ "$@" = "iphoneos" ]; then \
