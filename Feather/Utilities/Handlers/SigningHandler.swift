@@ -243,6 +243,19 @@ extension SigningHandler {
 		// MARK: Prominant values
 		
 		if let customIdentifier = options.appIdentifier {
+			// Background task identifiers that carry the bundle identifier are also listed with
+			// the new one: iOS registers only a task the Info.plist lists, an app may make its
+			// identifiers from the bundle identifier it runs as (a continued processing task's,
+			// iOS 26, is to start with it), and another may have them written in its code
+			if
+				let oldIdentifier = infoDictionary["CFBundleIdentifier"] as? String,
+				let permitted = infoDictionary["BGTaskSchedulerPermittedIdentifiers"] as? [String]
+			{
+				let renamed = permitted
+					.map { $0.replacingOccurrences(of: oldIdentifier, with: customIdentifier) }
+					.filter { !permitted.contains($0) }
+				infoDictionary.setObject(permitted + renamed, forKey: "BGTaskSchedulerPermittedIdentifiers" as NSCopying)
+			}
 			infoDictionary.setObject(customIdentifier, forKey: "CFBundleIdentifier" as NSCopying)
 		}
 		if let customName = options.appName {
