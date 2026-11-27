@@ -146,6 +146,31 @@ struct InstallPreviewView: View {
 				
 		Task.detached {
 			do {
+				if await !isSharing, await _installationMethod == 1 {
+					// idevice: the signed bundle goes to the device as it is, installed as a
+					// Developer app (as Xcode and Impactor install), which replaces the app even
+					// while it runs in the background; no .ipa is packaged for it
+					guard let appUrl = await Storage.shared.getAppDirectory(for: app) else {
+						throw SigningFileHandlerError.appNotFound
+					}
+					// The route to this device's services: LocalDevVPN's tunnel when it is on,
+					// otherwise Feather's own for as long as the installation takes
+					let tunnel = try await LoopbackTunnel.start()
+					defer {
+						if let tunnel {
+							LoopbackTunnel.stop(tunnel)
+						}
+					}
+					if tunnel != nil {
+						// Before iOS 17.4 the installer goes through the heartbeat's
+						// session, which could not connect without a tunnel
+						HeartbeatManager.shared.start(true)
+					}
+					let proxy = await InstallationProxy(viewModel: viewModel)
+					try await proxy.install(at: appUrl, suspend: app.identifier == Bundle.main.bundleIdentifier!)
+					return
+				}
+				
 				let handler = await ArchiveHandler(app: app, viewModel: viewModel)
 				try await handler.move()
 				
@@ -168,22 +193,6 @@ struct InstallPreviewView: View {
 								progressTask = task
 							}
 						}
-					} else if await _installationMethod == 1 {
-						// The route to this device's services: LocalDevVPN's tunnel when it is on,
-						// otherwise Feather's own for as long as the installation takes
-						let tunnel = try await LoopbackTunnel.start()
-						defer {
-							if let tunnel {
-								LoopbackTunnel.stop(tunnel)
-							}
-						}
-						if tunnel != nil {
-							// Before iOS 17.4 the installer goes through the heartbeat's
-							// session, which could not connect without a tunnel
-							HeartbeatManager.shared.start(true)
-						}
-						let handler = await InstallationProxy(viewModel: viewModel)
-						try await handler.install(at: packageUrl, suspend: app.identifier == Bundle.main.bundleIdentifier!)
 					}
 				} else {
 					let package = try await handler.moveToArchive(packageUrl, shouldOpen: !_useShareSheet)
