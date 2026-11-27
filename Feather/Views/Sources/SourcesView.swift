@@ -67,7 +67,7 @@ struct SourcesView: View {
 							NavigationLink {
 								SourceAppsView(object: [source], viewModel: viewModel)
 							} label: {
-								SourcesCellView(source: source)
+								SourcesCellView(source: source, repository: viewModel.sources[source])
 							}
 							.buttonStyle(.plain)
 						}
