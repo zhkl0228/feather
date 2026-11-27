@@ -89,12 +89,15 @@ pub(crate) unsafe fn session_arg<'a>(handle: u64) -> Result<&'a Session, String>
         .ok_or_else(|| "The Apple Account session is no longer available.".to_string())
 }
 
+/// Frees a string a `plume_*` function returned.
+///
+/// # Safety
+///
+/// `value` is null, or a string a `plume_*` function returned that has not been freed yet.
 #[no_mangle]
-pub extern "C" fn plume_string_free(value: *mut c_char) {
+pub unsafe extern "C" fn plume_string_free(value: *mut c_char) {
     if !value.is_null() {
-        unsafe {
-            drop(CString::from_raw(value));
-        }
+        drop(unsafe { CString::from_raw(value) });
     }
 }
 
